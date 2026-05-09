@@ -1,60 +1,60 @@
-Campus Notification System Design
+# Campus Notification System Design
 
-Stage 2: Storage Strategy & Scalability
-Database Choice
 
-For this system, I would go with PostgreSQL. Even though NoSQL databases are commonly used for notification systems, this use case requires reliable filtering by student_id along with consistent ordering by timestamp. A relational database handles these kinds of structured queries very efficiently and gives more predictable performance as the data grows.
+## Stage 1: API Design & Real-time Strategy
 
-Scalability Approach
+### Core Actions
+* **Fetch Notifications:** Retrieve all alerts for the logged-in student.
+* **Mark as Read:** Update the status of a specific alert to organize the inbox.
+* **Real-time Push:** Deliver instant updates via WebSockets.
 
-Since the system may eventually store millions of notifications, scaling cannot rely only on increasing server size. Instead, I’d use horizontal sharding based on a hash of student_id.
+### API Endpoints
+* **GET `/notifications`**
+    * **Headers:** `Authorization: Bearer <token>`
+* **PATCH `/notifications/:id/read`**
+    * **Payload:** `{ "isRead": true }`
 
-This approach ensures that all notifications for a particular student are stored on the same shard, which avoids expensive cross-shard queries and keeps lookups fast.
 
-During high-traffic periods like placement season, read traffic can spike heavily. To manage that, I’d introduce read replicas so dashboard and notification-view requests are handled separately from the main write database. This reduces load on the primary server and improves overall responsiveness.
+## Stage 2: Storage Strategy & Scalability
 
-Stage 3: Performance Bottleneck & Indexing
-Identifying the Bottleneck
+### Database Choice
+I recommend **PostgreSQL**. It provides reliable filtering by `student_id` and consistent ordering by `timestamp`. Its relational nature handles structured notification data more predictably than NoSQL as the system grows.
 
-The biggest concern with the current setup is query performance. With millions of rows in the notifications table, searching for unread notifications of a specific student without proper indexing would force the database to scan large portions of the table repeatedly.
+### Scalability Approach
+* **Horizontal Sharding:** Partition data based on a hash of `student_id` to ensure all data for a student resides on a single shard.
+* **Read Replicas:** Deploy replica databases to offload high-volume `GET` traffic during peak placement seasons.
 
-That kind of sequential scan becomes extremely expensive in terms of CPU and response time as the dataset grows.
+---
 
-Optimization Using Composite Indexing
+## Stage 3: Performance Bottleneck & Indexing
 
-To solve this, I would create a composite index like this:
+### The Bottleneck
+Without indexing, a query for unread notifications triggers a **Full Table Scan**. On a table with 5,000,000 rows, this results in high latency and CPU exhaustion.
 
+### The Solution: Composite Indexing
+```sql
 CREATE INDEX idx_notif_student_status 
-ON notifications (student_id, is_read, created_at DESC);
+ON notifications (student_id, is_read, created_at DESC); mpact: This reduces the lookup complexity from $O(N)$ to $O(\log N)$, allowing the database to jump directly to the relevant, pre-sorted records.
 
-The order of columns is important here.
+Stage 4: Overwhelmed Database Solution
+Solution: Redis Caching Layer
+Strategy: Cache the "Unread Count" and "Recent Notifications" in memory.
 
-First, the database filters records by student_id
-Then it narrows them further using the is_read flag
-Finally, the results are already sorted by latest notification time
+Invalidation: Use a Cache-Aside pattern where Redis keys are purged/updated immediately when a notification is marked as read or a new one is sent.
 
-This significantly reduces query time for the most common dashboard operations.
-
-I would also avoid adding unnecessary indexes on every column because excessive indexing increases write overhead. Since notifications may be inserted in bulk during announcements or placement drives, keeping write performance healthy is equally important.
+Benefit: Massive reduction in Database IOPS and sub-millisecond response times.
 
 Stage 5: High-Volume Dispatch Redesign
-Problem with the Current Approach
+The Problem
+Synchronous loops crash if one email fails. This is unreliable for 50,000+ students.
 
-The current notification-sending logic appears to be fully synchronous. That creates a major reliability issue when sending notifications to thousands of students.
+The Solution: Task Queues
+I propose an Event-Driven Architecture using BullMQ or RabbitMQ.
 
-For example, if an email fails midway through a batch or the SMTP provider starts rate-limiting requests, the entire process could slow down, stop unexpectedly, or leave many students without notifications.
+Producer: HR action adds jobs to a Redis-backed queue.
 
-Improved Architecture
+Consumer: Background workers process emails in batches.
 
-Instead of handling everything directly in the request cycle, I would move to an event-driven architecture.
+Resilience: Automatic retries for failed emails and persistent job storage.
 
-When HR clicks “Send Notification,” the backend should simply create a bulk job and push it into a Redis-backed queue system such as BullMQ. The API can immediately return a 202 Accepted response, confirming that the request has been received successfully.
-
-Separate background workers would then process these jobs asynchronously in smaller batches.
-
-Benefits:
-This design provides much better scalability and reliability.
--Failed jobs can automatically retry
--Worker crashes won’t lose notifications
--The HR dashboard remains responsive
--Large notification campaigns can be processed smoothly without blocking the main application
+Stage 6: Priority Inbox ImplementationScoring LogicPriority = (TypeWeight * 0.7) + (RecencyScore * 0.3)Weights: Placement (3), Result (2), Event (1).EfficiencyI would implement a Min-Heap of size 10. This maintains the top 10 highest-priority items with a maintenance cost of only $O(\log 10)$ per update, ensuring the "Priority Inbox" remains fast regardless of volume.
